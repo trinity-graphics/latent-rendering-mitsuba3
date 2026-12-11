@@ -41,7 +41,7 @@ public:
 
     Float eval_1(const SurfaceInteraction3f & /*it*/, Mask active) const override {
         MI_MASKED_FUNCTION(ProfilerPhase::TextureEvaluate, active);
-        return mean();
+        return dr::mean(m_value);
     }
 
     std::pair<Wavelength, UnpolarizedSpectrum>
@@ -52,10 +52,6 @@ public:
         DRJIT_MARK_USED(sample);
         UnpolarizedSpectrum value = eval(_si, active);
         return { dr::empty<Wavelength>(), value };
-    }
-
-    Float mean() const override {
-        return dr::mean(dr::mean(m_value));
     }
 
     ScalarFloat max() const override {

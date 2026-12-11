@@ -164,7 +164,7 @@ public:
                 return UnpolarizedSpectrum(lookup<Float>(x, active));
 
             return lookup_spectrum(x, si.wavelengths, active);
-        } else if constexpr (is_monochromatic_v<Spectrum>) {
+        } else if constexpr (is_monochromatic_v<Spectrum> || is_latent_v<Spectrum>) {
             return UnpolarizedSpectrum(eval_1(si, active));
         } else {
             return eval_3(si, active);
