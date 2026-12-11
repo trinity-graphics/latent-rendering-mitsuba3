@@ -1,3 +1,4 @@
+#include <nanobind/nanobind.h> // Needs to be first, to get `ref<T>` caster
 #include <mitsuba/python/python.h>
 #include <mitsuba/core/parser.h>
 #include <mitsuba/core/object.h>
@@ -181,16 +182,28 @@ static void parse_dict_impl(ParserState &state, const nb::dict &d,
                 if (!child_dict.contains("path"))
                     Throw("[%s] Resource path is missing 'path' attribute", path);
 
-                ref<FileResolver> fs = mitsuba::file_resolver();
                 fs::path resource_path(nb::cast<std::string_view>(child_dict["path"]));
 
                 if (!resource_path.is_absolute() && !fs::exists(resource_path))
-                    resource_path = fs->resolve(resource_path);
+                    resource_path = state.resolver->resolve(resource_path);
 
                 if (!fs::exists(resource_path))
                     Throw("[%s] Folder \"%s\" not found", path, resource_path);
 
-                fs->prepend(resource_path);
+                state.resolver->prepend(resource_path);
+                continue;
+            } else if (type == "import") {
+                if (parent_idx != 0)
+                    Throw("[%s] Python files can only be imported at the root "
+                          "of the dictionary.", path);
+
+                if (!child_dict.contains("filename"))
+                    Throw("[%s] Import is missing 'filename' attribute", path);
+
+                std::string filename = nb::cast<std::string>(nb::str((nb::handle) child_dict["filename"]));
+                if (std::find(state.imports.begin(), state.imports.end(),
+                              filename) == state.imports.end())
+                    state.imports.push_back(std::move(filename));
                 continue;
             }
 
@@ -260,6 +273,7 @@ static void parse_dict_impl(ParserState &state, const nb::dict &d,
 
 static ParserState parse_dict(const ParserConfig &, const nb::dict &d) {
     ParserState state;
+    state.resolver = new FileResolver(*file_resolver());
 
     // Create root node
     SceneNode root;
@@ -327,10 +341,10 @@ static nb::object single_object_or_list(std::vector<ref<Object>> &objects) {
     if (objects.size() == 1)
         return cast_object(objects[0]);
 
-    nb::list l;
+    nb::list_builder l(objects.size());
     for (ref<Object> &obj : objects)
-        l.append(cast_object(obj));
-    return l;
+        l.put(cast_object(obj));
+    return l.commit();
 }
 
 /// Get the current variant
@@ -345,33 +359,48 @@ MI_PY_EXPORT(parser) {
     // Create parser submodule
     auto parser = m.def_submodule("parser", "Scene parsing infrastructure");
 
+    // Python files imported by scenes are executed by mitsuba.detail
+    set_import_handler([](const std::vector<fs::path> &filenames) {
+        nb::gil_scoped_acquire gil;
+        nb::list list;
+        for (const fs::path &filename : filenames)
+            list.append(filename.string());
+        try {
+            nb::module_::import_("mitsuba.detail")
+                .attr("import_scene_extensions")(list);
+        } catch (nb::python_error &e) {
+            Throw("Error while importing the Python extensions of the scene:\n%s",
+                  e.what());
+        }
+    });
+
     // Export ParserConfig
-    nb::class_<ParserConfig>(parser, "ParserConfig")
+    nb::class_<ParserConfig>(parser, "ParserConfig", D(parser, ParserConfig))
         .def(nb::init<std::string_view>(), "variant"_a,
-             "Constructor that takes variant name")
+             D(parser, ParserConfig, ParserConfig))
         .def_rw("unused_parameters", &ParserConfig::unused_parameters,
-                "How to handle unused \"$key\" -> \"value\" substitution parameters: Error (default), Warn, or Debug")
+                D(parser, ParserConfig, unused_parameters))
         .def_rw("unused_properties", &ParserConfig::unused_properties,
-                "How to handle unused properties during instantiation: Error (default), Warn, or Debug")
+                D(parser, ParserConfig, unused_properties))
         .def_rw("max_include_depth", &ParserConfig::max_include_depth,
-                "Maximum include depth to prevent infinite recursion (default: 15)")
+                D(parser, ParserConfig, max_include_depth))
         .def_rw("variant", &ParserConfig::variant,
-                "Target variant for instantiation (e.g., \"scalar_rgb\", \"cuda_spectral\")")
+                D(parser, ParserConfig, variant))
         .def_rw("parallel", &ParserConfig::parallel,
-                "Enable parallel instantiation for better performance (default: true)")
+                D(parser, ParserConfig, parallel))
         .def_rw("merge_equivalent", &ParserConfig::merge_equivalent,
-                "Enable merging of equivalent nodes (deduplication) (default: true)")
+                D(parser, ParserConfig, merge_equivalent))
         .def_rw("merge_meshes", &ParserConfig::merge_meshes,
-                "Enable merging of meshes into a single merge shape (default: true)");
+                D(parser, ParserConfig, merge_meshes));
 
     // Export SceneNode
-    nb::class_<SceneNode>(parser, "SceneNode")
+    nb::class_<SceneNode>(parser, "SceneNode", D(parser, SceneNode))
         .def(nb::init<>())
         .def(nb::init<const SceneNode &>(), "Copy constructor")
-        .def_rw("type", &SceneNode::type, "Object type")
-        .def_rw("file_index", &SceneNode::file_index, "File index in ParserState::files")
-        .def_rw("offset", &SceneNode::offset, "Byte offset of the node within the parsed file/string")
-        .def_rw("props", &SceneNode::props, "Properties of this node")
+        .def_rw("type", &SceneNode::type, D(parser, SceneNode, type))
+        .def_rw("file_index", &SceneNode::file_index, D(parser, SceneNode, file_index))
+        .def_rw("offset", &SceneNode::offset, D(parser, SceneNode, offset))
+        .def_rw("props", &SceneNode::props, D(parser, SceneNode, props))
         .def("__eq__", &SceneNode::operator==)
         .def("__ne__", &SceneNode::operator!=);
 
@@ -380,12 +409,16 @@ MI_PY_EXPORT(parser) {
         parser, "SceneNodeList");
 
     // Export ParserState
-    nb::class_<ParserState>(parser, "ParserState")
+    nb::class_<ParserState>(parser, "ParserState", D(parser, ParserState))
         .def(nb::init<>())
         .def(nb::init<const ParserState &>(), "Copy constructor")
-        .def_rw("nodes", &ParserState::nodes, "List of all scene nodes")
-        .def_rw("node_paths", &ParserState::node_paths, "Node paths for dictionary parsing")
-        .def_rw("files", &ParserState::files, "List of parsed files")
+        .def_rw("nodes", &ParserState::nodes, D(parser, ParserState, nodes))
+        .def_rw("node_paths", &ParserState::node_paths, D(parser, ParserState, node_paths))
+        .def_rw("files", &ParserState::files, D(parser, ParserState, files))
+        .def_rw("resolver", &ParserState::resolver, D(parser, ParserState, resolver))
+        .def_rw("imports", &ParserState::imports,
+                "Python files that the scene imports, as written in the scene "
+                "description. They are executed before the scene is instantiated.")
         .def_prop_rw("id_to_index",
             [](const ParserState &s) {
                 nb::dict result;
@@ -399,8 +432,8 @@ MI_PY_EXPORT(parser) {
                     s.id_to_index[nb::cast<std::string>(key)] = nb::cast<size_t>(value);
                 }
             },
-            "Map from IDs to node indices")
-        .def_rw("versions", &ParserState::versions, "Version number for each file")
+            D(parser, ParserState, id_to_index))
+        .def_rw("versions", &ParserState::versions, D(parser, ParserState, versions))
         .def_prop_ro("root",
             [](ParserState &s) -> SceneNode & {
                 if (s.nodes.empty())
@@ -408,7 +441,7 @@ MI_PY_EXPORT(parser) {
                 return s.root();
             },
             nb::rv_policy::reference_internal,
-            "Access the root node")
+            D(parser, ParserState, root))
         .def("__eq__", &ParserState::operator==)
         .def("__ne__", &ParserState::operator!=);
 
@@ -418,14 +451,14 @@ MI_PY_EXPORT(parser) {
               return parse_file(config, fs::path(filename), convert_param_list(kwargs));
           },
           "config"_a, "filename"_a, "kwargs"_a,
-          "Parse a scene from an XML file");
+          D(parser, parse_file));
 
     parser.def("parse_string",
           [](const ParserConfig &config, std::string_view string, nb::kwargs kwargs) {
               return parse_string(config, string, convert_param_list(kwargs));
           },
           "config"_a, "string"_a, "kwargs"_a,
-          "Parse a scene from an XML string");
+          D(parser, parse_string));
 
     parser.def("parse_dict", &parse_dict,
           "config"_a, "dict"_a,
@@ -433,42 +466,42 @@ MI_PY_EXPORT(parser) {
 
     parser.def("transform_upgrade", &transform_upgrade,
           "config"_a, "state"_a,
-          "Upgrade scene data to latest version");
+          D(parser, transform_upgrade));
 
     parser.def("transform_resolve_references", &transform_resolve,
           "config"_a, "state"_a,
-          "Resolve named references and raise an error when detecting broken links");
+          D(parser, transform_resolve));
 
     parser.def("transform_resolve", &transform_resolve,
           "config"_a, "state"_a,
-          "Resolve named references and raise an error when detecting broken links");
+          D(parser, transform_resolve));
 
     parser.def("transform_merge_equivalent", &transform_merge_equivalent,
           "config"_a, "state"_a,
-          "Merge equivalent nodes to reduce memory usage and improve performance");
+          D(parser, transform_merge_equivalent));
 
     parser.def("transform_merge_meshes", &transform_merge_meshes,
           "config"_a, "state"_a,
-          "Combine meshes with identical materials");
+          D(parser, transform_merge_meshes));
 
     parser.def("transform_reorder", &transform_reorder,
           "config"_a, "state"_a,
-          "Reorder immediate children of scene nodes for better readability");
+          D(parser, transform_reorder));
 
     parser.def("transform_relocate", &transform_relocate,
           "config"_a, "state"_a, "output_directory"_a,
-          "Relocate scene files to organized subfolders");
+          D(parser, transform_relocate));
 
     parser.def("transform_all", &transform_all,
           "config"_a, "state"_a,
-          "Apply all transformations in the correct order");
+          D(parser, transform_all));
 
     parser.def("file_location", &file_location,
           "state"_a, "node"_a,
-          "Get human-readable file location for a node");
+          D(parser, file_location));
 
     parser.def("instantiate",
-          [](const ParserConfig &config, ParserState &state) -> nb::object {
+          [](const ParserConfig &config, const ParserState &state) -> nb::object {
               std::vector<ref<Object>> objects;
               {
                   nb::gil_scoped_release release;
@@ -477,15 +510,15 @@ MI_PY_EXPORT(parser) {
               return single_object_or_list(objects);
           },
           "config"_a, "state"_a,
-          "Instantiate the parsed representation into concrete Mitsuba objects");
+          D(parser, instantiate));
 
     parser.def("write_file", &write_file,
           "state"_a, "filename"_a, "add_section_headers"_a = false,
-          "Write scene data to an XML file");
+          D(parser, write_file));
 
     parser.def("write_string", &write_string,
           "state"_a, "add_section_headers"_a = false,
-          "Convert scene data to an XML string");
+          D(parser, write_string));
 
     // ======================== Main interface ========================
 
@@ -500,47 +533,35 @@ MI_PY_EXPORT(parser) {
             config.merge_equivalent = optimize;
             config.merge_meshes = optimize;
 
-            // Set up FileResolver like the old parser does
-            fs::path filename(name);
-            if (!fs::exists(filename))
-                Throw("\"%s\": file does not exist!", filename);
-
-            ref<FileResolver> fs_backup = file_resolver();
-            ref<FileResolver> fs = new FileResolver(*fs_backup);
-            fs->prepend(filename.parent_path());
-            set_file_resolver(fs.get());
-
             std::vector<ref<Object>> objects;
-            try {
+            {
                 nb::gil_scoped_release release;
                 parser::ParserState state = parser::parse_file(config, name, params);
                 parser::transform_all(config, state);
                 objects = parser::instantiate(config, state);
-            } catch (...) {
-                set_file_resolver(fs_backup.get());
-                throw;
             }
-
-            set_file_resolver(fs_backup.get());
 
             return single_object_or_list(objects);
         },
+        nb::sig("def load_file(path: str, parallel: bool = True, "
+                "optimize: bool = True, **kwargs) -> typing.Any"),
         "path"_a, "parallel"_a = true, "optimize"_a = true, "kwargs"_a,
-        R"doc(Load a Mitsuba scene or object from an XML file
+        R"doc(
+        Load a Mitsuba scene or object from an XML file
 
-Parameter ``name``:
-    The XML scene description's filename
+        Returns the loaded object, or a list of objects if the description
+        contains several top-level entries. The declared return type is
+        ``typing.Any`` so that the concrete type (e.g. :py:class:`Scene`) can
+        be used without a cast.
 
-Parameter ``parallel``:
-    Whether the loading should be executed on multiple threads in parallel
-
-Parameter ``optimize``:
-    Whether to enable optimizations like merging identical objects (default: True)
-
-Parameter ``kwargs``:
-    A dictionary of key value pairs that will replace any default parameters declared in the XML.
-
-)doc");
+        Args:
+            path: The XML scene description's filename
+            parallel: Whether the loading should be executed on multiple threads in parallel
+            optimize: Whether to enable optimizations like merging identical objects
+                (default: True)
+            kwargs: A dictionary of key value pairs that will replace any default
+                parameters declared in the XML.
+        )doc");
 
 
     m.def(
@@ -563,22 +584,25 @@ Parameter ``kwargs``:
 
             return single_object_or_list(objects);
         },
+        nb::sig("def load_string(value: str, parallel: bool = True, "
+                "optimize: bool = True, **kwargs) -> typing.Any"),
         "value"_a, "parallel"_a = true, "optimize"_a = true, "kwargs"_a,
-        R"doc(Load a Mitsuba scene or object from an XML string
+        R"doc(
+        Load a Mitsuba scene or object from an XML string
 
-Parameter ``value``:
-    The XML scene description as a string
+        Returns the loaded object, or a list of objects if the description
+        contains several top-level entries. The declared return type is
+        ``typing.Any`` so that the concrete type (e.g. :py:class:`Scene`) can
+        be used without a cast.
 
-Parameter ``parallel``:
-    Whether the loading should be executed on multiple threads in parallel
-
-Parameter ``optimize``:
-    Whether to enable optimizations like merging identical objects (default: True)
-
-Parameter ``kwargs``:
-    A dictionary of key value pairs that will replace any default parameters declared in the XML.
-
-)doc");
+        Args:
+            value: The XML scene description as a string
+            parallel: Whether the loading should be executed on multiple threads in parallel
+            optimize: Whether to enable optimizations like merging identical objects
+                (default: True)
+            kwargs: A dictionary of key value pairs that will replace any default
+                parameters declared in the XML.
+        )doc");
 
     m.def(
         "load_dict",
@@ -589,39 +613,33 @@ Parameter ``kwargs``:
             config.merge_equivalent = optimize;
             config.merge_meshes = optimize;
 
-            ref<FileResolver> fs_backup = file_resolver();
-            ref<FileResolver> fs = new FileResolver(*fs_backup);
-            set_file_resolver(fs.get());
+            // Parse, transform, and instantiate
+            parser::ParserState state = parse_dict(config, dict);
 
             std::vector<ref<Object>> objects;
-            try {
-                // Parse, transform, and instantiate
-                parser::ParserState state = parse_dict(config, dict);
-                {
-                    nb::gil_scoped_release release;
-                    parser::transform_all(config, state);
-                    objects = parser::instantiate(config, state);
-                }
-            } catch(...) {
-                set_file_resolver(fs_backup.get());
-                throw;
+            {
+                nb::gil_scoped_release release;
+                parser::transform_all(config, state);
+                objects = parser::instantiate(config, state);
             }
-
-            set_file_resolver(fs_backup.get());
 
             return single_object_or_list(objects);
         },
+        nb::sig("def load_dict(dict: dict, parallel: bool = True, "
+                "optimize: bool = True) -> typing.Any"),
         "dict"_a, "parallel"_a=true, "optimize"_a=true,
-        R"doc(Load a Mitsuba scene or object from an Python dictionary
+        R"doc(
+        Load a Mitsuba scene or object from an Python dictionary
 
-Parameter ``dict``:
-    Python dictionary containing the object description
+        Returns the loaded object, or a list of objects if the dictionary
+        contains several top-level entries. The declared return type is
+        ``typing.Any`` so that the concrete type (e.g. :py:class:`Scene`) can
+        be used without a cast.
 
-Parameter ``parallel``:
-    Whether the loading should be executed on multiple threads in parallel
-
-Parameter ``optimize``:
-    Whether to enable optimizations like merging identical objects (default: True)
-
-)doc");
+        Args:
+            dict: Python dictionary containing the object description
+            parallel: Whether the loading should be executed on multiple threads in parallel
+            optimize: Whether to enable optimizations like merging identical objects
+                (default: True)
+        )doc");
 }

@@ -378,6 +378,23 @@ def test_construct_from_non_contiguous_array(variants_all_rgb):
         assert dr.allclose(strided, np.array(b))
 
 
+def test_construct_from_readonly_array(variants_all_rgb):
+    arr = np.arange(4 * 3 * 3, dtype=np.float32).reshape((4, 3, 3))
+
+    # 1. Read-only C-contiguous array
+    ro_contig = arr.copy()
+    ro_contig.flags.writeable = False
+    b_contig = mi.Bitmap(ro_contig)
+    assert dr.allclose(ro_contig, np.array(b_contig))
+
+    # 2. Read-only non-contiguous array (e.g. np.broadcast_to)
+    ro_broadcast = np.broadcast_to(arr[:, :, :1], (4, 3, 3))
+    assert not ro_broadcast.flags.writeable
+    assert not ro_broadcast.flags.c_contiguous
+    b_broadcast = mi.Bitmap(ro_broadcast)
+    assert dr.allclose(ro_broadcast, np.array(b_broadcast))
+
+
 def test_construct_from_int8_array(variants_all_rgb):
     # test uint8
     b_np = np.reshape(np.arange(16), (4, 4, 1)).astype(np.uint8)
@@ -439,3 +456,23 @@ def test_check_weight_division(variant_scalar_rgb):
     assert np.all(x[0, 0, :] == (2, 0, 0, 0))
     assert np.all(x[1, 0, :] == (1, 0, 0, 0))
     assert np.all(x[2, 0, :] == (2, 0, 0, 0))
+
+
+def test_write_async(variant_scalar_rgb, tmpdir, np_rng):
+    ref = np.float32(np_rng.random((10, 10, 3)))
+    b = mi.Bitmap(ref)
+    tmp_file = os.path.join(str(tmpdir), "out_async.exr")
+    b.write_async(tmp_file)
+    mi.Thread.wait_for_tasks()
+    b2 = mi.Bitmap(tmp_file)
+    os.remove(tmp_file)
+    assert np.allclose(np.array(b2), ref)
+
+
+@pytest.mark.parametrize('length', [0, 5, 17])
+def test_read_short_corrupt_file(variant_scalar_rgb, tmpdir, length):
+    tmp_file = os.path.join(str(tmpdir), 'corrupt.bin')
+    with open(tmp_file, 'wb') as f:
+        f.write(bytes([0x13, 0x37, 0xAB, 0xCD] * 5)[:length])
+    with pytest.raises(RuntimeError, match='Unknown file format'):
+        mi.Bitmap(tmp_file)
